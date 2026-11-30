@@ -4,6 +4,7 @@ import argparse
 import asyncio
 from datetime import datetime
 from random import Random
+from re import sub
 from statistics import median
 from unittest.mock import patch
 
@@ -30,7 +31,7 @@ async def main(name):
     from league_schedule import JST
     from models import (FinishAnotherNotationLivePayload, FinishLivePayload, SenseScoreBlock,
                         StartLessonPayload, StartLivePayload)
-    from models.enums import MatchingResult, TimingTypes
+    from models.enums import ClearLamps, MatchingResult, TimingTypes
     from protocol import expand, unpack_stream
 
     assert ghost_live.rival_display_score(2_400_000, 999_375, 999_231) == 2_399_654
@@ -38,6 +39,8 @@ async def main(name):
     assert ghost_live.rival_display_score(2_020, 1_000_000, 1_000_001) == 2_021
     assert ghost_live.rival_display_score(0, 0, 0) == 0
     assert ghost_live.rival_display_score(0, 0, 990_000) == 1
+    assert ghost_live.record_entry(None) == '--'
+    assert ghost_live.record_entry({'clearLamp': ClearLamps.None_, 'achievementRate': 96.2845}) == '962845--'
 
     app = serve.app
     async with app.router.lifespan_context(app):
@@ -51,6 +54,7 @@ async def main(name):
             assert party is not None and lesson_base is not None, 'Prepare a save with a party and lesson actors'
             await c.conn.execute(f'DELETE FROM {ghost_live.TABLE} WHERE "userId"=$1', uid)
             await c.conn.execute(f'DELETE FROM {play_history.TABLE} WHERE "userId"=$1', uid)
+            await c.conn.execute(f'DELETE FROM {play_history.BEST_SCORE_TABLE} WHERE "userId"=$1', uid)
             choices = await ghost_live.eligible(State(c, uid))
 
         transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
@@ -100,6 +104,21 @@ async def main(name):
             charts = {int(row.difficulty): row for row in cache.live_master if row.music_master_id == music}
             finish = 'FinishAndValidate'
 
+            async with app.acquire_db() as c, c.transaction():
+                s = State(c, uid)
+                for difficulty, lamp, rate in ((1, ClearLamps.FullCombo, 100.2314),
+                                               (2, ClearLamps.None_, 0.0),
+                                               (3, ClearLamps.AllPerfectMulti2, 100.9864),
+                                               (4, ClearLamps.FullComboMulti1, 100.5342),
+                                               (5, ClearLamps.Clear, 99.8532)):
+                    chart_id = charts[difficulty].id_
+                    stats = dict(timesCompleted=int(bool(lamp)), clearLamp=int(lamp), achievementRate=rate)
+                    row = await s.one('Live', liveMasterId=chart_id)
+                    if row is None:
+                        await s.insert('Live', liveMasterId=chart_id, status=0, rateGrade=0, notationRate=0.0, **stats)
+                    else:
+                        await s.update('Live', row, **stats)
+
             async def match():
                 return await post('MatchingGhostLive', model='MatchingGhostLiveResult')
 
@@ -112,6 +131,9 @@ async def main(name):
             with patch.object(ghost_live, 'draw', return_value=music) as draw:
                 first, second = await asyncio.gather(match(), match())
             assert first == second and first.ghost_live_master_id == stage.id_
+            name = first.ghost_user_profile.user_name
+            assert sub(r'</?size(?:=\d+)?>', '', name) == '1002314FC|--|1009864AP|1005342FC|998532CL', name
+            assert name.startswith('<size=14>100</size><size=12>2314</size><size=13>FC</size>'), name
             draw.assert_called_once()
             assert set(draw.call_args.args[0]) == set(choices)
             assert len({slot.character_master_id for slot in first.ghost_live_info.party_slot}) == 5
@@ -215,6 +237,11 @@ async def main(name):
 
             async with app.acquire_db() as c, c.transaction():
                 s = State(c, uid)
+                olivier_id = charts[5].id_
+                await c.conn.execute(f'DELETE FROM {play_history.BEST_SCORE_TABLE} WHERE "userId"=$1 AND "liveMasterId"=$2',
+                                     uid, olivier_id)
+                await play_history.ensure_table(c)
+                assert await play_history.best_scores(s, [olivier_id]) == {olivier_id: 2_400_000}
                 recent = await play_history.recent_clears(s, [chart.id_], 20)
                 assert len(recent) == 2  # the hand-played Ghost Live and lesson
                 for difficulty, counts in ((4, (900, 100, 0, 0, 0, 0)), (5, (850, 0, 150, 0, 0, 0))):
@@ -232,7 +259,29 @@ async def main(name):
             assert all(row['maxCombo'] == 1000 for row in rows if not row['anotherNotationMasterId'])
             print('PASS: normal, lesson, alternate and battle samples persist, rotate per chart, and calibrate each difficulty separately')
 
+            async with app.acquire_db() as c, c.transaction():
+                s = State(c, uid)
+                st, ol = charts[4].id_, charts[5].id_
+                high_score = play_history.Play((0, 20, 0, 0, 0, 0), 99_999_999, True, 20)
+                await play_history.record(s, st, 'normal', high_score, auto=True)
+                await play_history.record(s, ol, 'normal', play_history.Play(high_score.judgments, high_score.score, False, 20))
+                await play_history.record(s, st, 'alternate', high_score, alternate=alternate.id_)
+                assert await play_history.best_scores(s, [st, ol]) == {st: 2020, ol: 2_400_000}
+                await play_history.ensure_table(c)
+                assert await play_history.best_scores(s, [st, ol]) == {st: 2020, ol: 2_400_000}
+
             past_chart = charts[2]
+            await post('Start', StartLivePayload(party_id=party, live_master_id=past_chart.id_))
+            await post(finish, finish_payload(TimingTypes.GREAT, life=0))
+            failed = (await history())[-1]
+            assert not failed['cleared'] and failed['achievement'] == 800_000
+            with patch.object(ghost_live, 'draw', return_value=music):
+                failed_match = await match()
+            name = failed_match.ghost_user_profile.user_name
+            assert sub(r'</?size(?:=\d+)?>', '', name) == '1002314FC|800000--|1009864AP|1010000AP|1010000AP', name
+            assert name.count('<size=12>') == 5 and name.count('<size=10>0000</size>') == 3, name
+            assert '<size=12>80</size><size=10>0000</size><size=11>--</size>' in name, name
+
             await post('Start', StartLivePayload(party_id=party, live_master_id=past_chart.id_))
             await post(finish, finish_payload(TimingTypes.PERFECT))
             past = (await history())[-1]
@@ -245,7 +294,9 @@ async def main(name):
 
             with patch.object(ghost_live, 'draw', return_value=music):
                 secret_match = await match()
-            assert secret_match.ghost_user_profile.user_name.startswith(ghost_live.LABEL)
+            name = secret_match.ghost_user_profile.user_name
+            assert sub(r'</?size(?:=\d+)?>', '', name) == '1002314FC|1000000AP|1009864AP|1010000AP|1010000AP', name
+            print('PASS: the match fits five charts on one line and shows the best rate even on a failed chart')
             with patch.object(ghost_live, 'PAST_SELF_CHANCE', 1.0), patch.object(ghost_rating, 'target') as simulated:
                 await start(past_chart)
             simulated.assert_not_called()

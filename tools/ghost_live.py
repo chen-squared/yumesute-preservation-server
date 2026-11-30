@@ -10,7 +10,7 @@ from gameplay import Rejected, master, transaction
 from helpers.cache import cache
 from helpers.msgpack import fault, respond
 from models import GhostLiveInfo, GhostLiveResult, MatchingGhostLiveResult, PartySlotDetail, UserProfileDetail
-from models.enums import MatchingResult
+from models.enums import ClearLamps, MatchingResult, MusicDifficulties
 
 import ghost_rating
 import ghost_schedule
@@ -38,6 +38,15 @@ async def ensure_table(conn):
 
 async def current(s):
     return await s.conn.conn.fetchrow(f'SELECT * FROM {TABLE} WHERE "userId"=$1', s.uid)
+
+
+async def hold_match(s, stage_id):
+    seed = randbits(63)
+    await s.conn.conn.execute(f'''INSERT INTO {TABLE} ("userId","ghostMasterId",seed)
+        VALUES ($1,$2,$3) ON CONFLICT ("userId") DO UPDATE
+        SET "ghostMasterId"=EXCLUDED."ghostMasterId",seed=EXCLUDED.seed,targets='{{}}'::jsonb''',
+        s.uid, stage_id, seed)
+    return seed
 
 
 def opponent(seed, points=None, *, played_at=None):
@@ -71,6 +80,54 @@ async def eligible(s):
     return by_song
 
 
+def record_entry(record):
+    if record is None:
+        return '--'
+    lamp = record['clearLamp']
+    rate = round(record['achievementRate'] * RATE_SCALE)
+    if lamp >= ClearLamps.AllPerfect:
+        status = 'AP'
+    elif lamp >= ClearLamps.FullCombo:
+        status = 'FC'
+    elif lamp >= ClearLamps.Clear:
+        status = 'CL'
+    elif rate:
+        status = '--'
+    else:
+        return '--'
+    return f'{rate}{status}'
+
+
+async def record_name(s, music_id):
+    difficulties = (MusicDifficulties.Normal, MusicDifficulties.Hard, MusicDifficulties.Extra,
+                    MusicDifficulties.Stella, MusicDifficulties.Olivier)
+    charts = {chart.difficulty: chart.id_ for chart in cache.live_master
+              if chart.music_master_id == music_id and chart.difficulty in difficulties}
+    ids = set(charts.values())
+    records = {row['liveMasterId']: row for row in await s.rows('Live') if row['liveMasterId'] in ids}
+    entries = [record_entry(records.get(charts.get(difficulty))) for difficulty in difficulties]
+    filled = sum(entry != '--' for entry in entries)
+    # Keep the longest row for each number of records inside the name field.
+    if filled == 5:
+        whole_size = 12
+    elif filled == 4:
+        whole_size = 14
+    else:
+        whole_size = 18
+    fraction_size = whole_size - 2
+    lamp_size = whole_size - 1
+
+    segments = []
+    for entry in entries:
+        digits, lamp = entry[:-2], entry[-2:]
+        whole, fraction = digits[:-4], digits[-4:]
+        text = f'<size={whole_size}>{whole}</size>' if whole else ''
+        if fraction:
+            text += f'<size={fraction_size}>{fraction}</size>'
+        segments.append(f'{text}<size={lamp_size}>{lamp}</size>')
+    return '<size=9>|</size>'.join(segments)
+
+
 @router.post('/api/Lives/MatchingGhostLive')
 async def match(request: Request):
     try:
@@ -82,14 +139,11 @@ async def match(request: Request):
             held = master('ghost_live_master', pending['ghostMasterId']) if pending else None
             if held is None or held.music_master_id not in choices:
                 held = choices[draw(choices)]
-                seed = randbits(63)
-                await s.conn.conn.execute(f'''INSERT INTO {TABLE} ("userId","ghostMasterId",seed)
-                    VALUES ($1,$2,$3) ON CONFLICT ("userId") DO UPDATE
-                    SET "ghostMasterId"=EXCLUDED."ghostMasterId",seed=EXCLUDED.seed,targets='{{}}'::jsonb''',
-                    s.uid, held.id_, seed)
+                seed = await hold_match(s, held.id_)
             else:
                 seed = pending['seed']
             profile, info = opponent(seed)
+            profile.user_name = await record_name(s, held.music_master_id)
         return respond(MatchingGhostLiveResult(ghost_live_master_id=held.id_, ghost_user_profile=profile,
                                                ghost_live_info=info))
     except Rejected as exc:

@@ -9,6 +9,7 @@ from models.enums import TimingTypes
 
 
 TABLE = 'preservation_play_history'
+BEST_SCORE_TABLE = 'preservation_chart_best_score'
 PER_CHART = 20
 RATE_SCALE = 10_000
 WEIGHTS = (101, 100, 80, 50, 0, 0)
@@ -67,6 +68,17 @@ async def ensure_table(conn):
         await conn.conn.execute(f'ALTER TABLE {TABLE} ALTER COLUMN "starActs" DROP NOT NULL')
     await conn.conn.execute(f'CREATE INDEX IF NOT EXISTS preservation_play_history_chart '
                             f'ON {TABLE} ("userId","liveMasterId","anotherNotationMasterId",id DESC)')
+    await conn.conn.execute(f'''CREATE TABLE IF NOT EXISTS {BEST_SCORE_TABLE} (
+        "userId" bigint NOT NULL REFERENCES accounts("userId") ON DELETE CASCADE,
+        "liveMasterId" bigint NOT NULL,
+        score bigint NOT NULL,
+        PRIMARY KEY ("userId","liveMasterId"))''')
+    await conn.conn.execute(f'''INSERT INTO {BEST_SCORE_TABLE} ("userId","liveMasterId",score)
+        SELECT "userId","liveMasterId",max(score) FROM {TABLE}
+        WHERE "liveMasterId">0 AND "anotherNotationMasterId"=0 AND cleared AND NOT "isAutoPlay"
+        GROUP BY "userId","liveMasterId"
+        ON CONFLICT ("userId","liveMasterId") DO UPDATE SET score=EXCLUDED.score
+        WHERE {BEST_SCORE_TABLE}.score<EXCLUDED.score''')
 
 
 async def record(s, live_id, mode, play, *, auto=False, alternate=0, rival=None):
@@ -81,9 +93,19 @@ async def record(s, live_id, mode, play, *, auto=False, alternate=0, rival=None)
         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)''',
         s.uid, live_id, alternate, mode, time.time_ns() // 1000, bool(auto), play.cleared,
         play.points, play.judgments, play.score, play.max_combo, rival)
+    if live_id and not alternate and not auto and play.cleared:
+        await s.conn.conn.execute(f'''INSERT INTO {BEST_SCORE_TABLE} ("userId","liveMasterId",score)
+            VALUES ($1,$2,$3) ON CONFLICT ("userId","liveMasterId") DO UPDATE SET score=EXCLUDED.score
+            WHERE {BEST_SCORE_TABLE}.score<EXCLUDED.score''', s.uid, live_id, play.score)
     await s.conn.conn.execute(f'''DELETE FROM {TABLE} WHERE id IN (
         SELECT id FROM {TABLE} WHERE "userId"=$1 AND "liveMasterId"=$2 AND "anotherNotationMasterId"=$3
         ORDER BY id DESC OFFSET $4)''', s.uid, live_id, alternate, PER_CHART)
+
+
+async def best_scores(s, live_ids):
+    rows = await s.conn.conn.fetch(f'''SELECT "liveMasterId",score FROM {BEST_SCORE_TABLE}
+        WHERE "userId"=$1 AND "liveMasterId"=ANY($2::bigint[])''', s.uid, live_ids)
+    return {row['liveMasterId']: row['score'] for row in rows}
 
 
 async def recent_clears(s, live_ids, limit):
